@@ -1,0 +1,23 @@
+[project]
+name = "tendril"
+version = "0.1.0"
+description = "STEP in, 3D-printable topology-optimised STEP/STL out"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "cadquery-ocp-novtk>=7.8",
+  "numpy",
+  "scipy",
+  "numba",
+  "scikit-image",
+  "manifold3d>=3.0",
+  "shapely",
+  "fastapi",
+  "uvicorn",
+  "websockets",
+  "python-multipart",
+  "hidapi",
+  "warp-lang",
+]
+
+[tool.uv]
+package = false

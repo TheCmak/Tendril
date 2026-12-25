@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tendril</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><path d='M2 2h3l9 9v3h-3L2 5z' fill='%23d9560b'/><path d='M2 9v5h5z' fill='%231f6fb5'/></svg>">
+<link rel="stylesheet" href="style.css">
+<script>document.documentElement.dataset.theme = localStorage.theme || 'light'</script>
+</head>
+<body>
+<header>
+  <strong>Tendril</strong>
+  <nav id="tabs"></nav>
+  <span id="file"></span>
+</header>
+<main>
+  <aside id="side"></aside>
+  <section id="stage">
+    <div id="view"></div>
+    <div id="bar">
+    <div id="tools"></div>
+    <div id="views">
+      <span id="cam"><button data-view="fit" title="Fit to screen (F or double-click)">Fit</button><button data-view="iso">Iso</button><button data-view="front">Front</button><button data-view="top">Top</button><button data-view="right">Right</button>
+      <span class="sep"></span>
+      <label>Section <select id="secAxis"><option value="">Off</option><option value="x">X</option><option value="y">Y</option><option value="z">Z</option></select></label>
+      <input type="range" id="secPos" min="0" max="1" step="0.005" value="0.5" aria-label="Section position" hidden>
+      <span class="sep"></span></span>
+      <button id="smBtn" aria-haspopup="true"></button><button id="themeBtn"></button>
+    </div>
+    </div>
+    <div id="tip" hidden></div>
+    <div id="legend" hidden></div>
+    <div id="drop"></div>
+    <div id="timeline" hidden></div>
+  </section>
+</main>
+<div id="smPop" hidden></div>
+<div id="toast" role="status" hidden></div>
+<input type="file" id="pick" accept=".step,.stp,.STEP,.STP" hidden>
+<script type="module" src="app.js"></script>
+</body>
+</html>
