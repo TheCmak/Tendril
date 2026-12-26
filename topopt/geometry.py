@@ -12,7 +12,9 @@ from .voxel import flip
 
 class Part:
     def __init__(self, path):
-        self.shape = cad.read_step(path)
+        raw = cad.read_step(path)
+        self.n_solids = len(cad.solids(raw))
+        self.shape = cad.fuse(raw)
         self.bounds = cad.bounds(self.shape)
         self.volume = cad.volume(self.shape)
         size = float(np.linalg.norm(np.ptp(self.bounds, axis=0)))
@@ -20,7 +22,6 @@ class Part:
         self.V, self.T, self.tri_face = cad.tessellate(self.shape, self.tol)
         self.faces = cad.face_info(self.shape)
         self.edges = cad.edge_lines(self.shape, self.tol)
-        self.n_solids = len(cad.solids(self.shape))
 
     def manifold(self):
         v, t = cad.merge(self.V, self.T)
@@ -106,7 +107,9 @@ def solidify(part, grid, rho, ex, thicken=0.0):
 def _freeform(part, grid, rho, thicken):
     pad = 3
     r, solid = _mirror_fill(rho, grid.mask, grid.sym)
-    f = _extend(np.pad(r, pad), np.pad(solid, pad))
+    orig = part.manifold()
+    # without a clean CAD volume to trim against, stay inside the voxels instead of growing past the part
+    f = _extend(np.pad(r, pad), np.pad(solid, pad)) if orig is not None else np.pad(rho * grid.mask, pad)
     fine = zoom(f, 2, order=1, grid_mode=True, mode="nearest") if f.size < 6_000_000 else f
     k = fine.shape[0] / f.shape[0]
     fine = _mirror_mean(gaussian_filter(fine, 0.9 * k), grid.sym, k, pad)
@@ -118,14 +121,13 @@ def _freeform(part, grid, rho, thicken):
     m = mf.Manifold(mf.Mesh(V, T))
     if m.status() != mf.Error.NoError:
         raise RuntimeError(f"surface is not closed ({m.status()})")
-    orig = part.manifold()
     if orig is not None:
         m = m ^ orig
     m = _drop_islands(m).simplify(0.02 * grid.h)
     if m.is_empty():
         raise RuntimeError("no solid material left")
     out = m.to_mesh()
-    return dict(mesh=(np.array(out.vert_properties)[:, :3], np.array(out.tri_verts)), volume=m.volume(), manifold=m)
+    return dict(mesh=(np.array(out.vert_properties)[:, :3], np.array(out.tri_verts)), volume=m.volume(), manifold=m, trimmed=orig is not None)
 
 
 def _extruded(part, grid, rho, ax, thicken):

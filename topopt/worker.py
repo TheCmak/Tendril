@@ -29,13 +29,24 @@ def be_polite():
         pass
 
 
+def check_step(path, q):
+    """Reads an uploaded file in a throwaway process: a broken STEP can crash the CAD kernel outright."""
+    try:
+        from .geometry import Part
+        Part(path)
+        q.put(None)
+    except Exception as e:
+        q.put(str(e) or type(e).__name__)
+
+
 def main(step, setup, cfg, outdir, q, stop):
     be_polite()
-    threads = int(cfg.get("threads") or 0)
-    if threads:
-        os.environ["OMP_NUM_THREADS"] = str(threads)
-        os.environ["NUMBA_NUM_THREADS"] = str(threads)
     try:
+        # numba is already loaded by now, so environment variables would come too late
+        import numba
+        threads = int(cfg.get("threads") or 0)
+        if threads:
+            numba.set_num_threads(max(1, min(threads, numba.config.NUMBA_NUM_THREADS)))
         import numpy as np
         from . import optimize
         from .geometry import Part
@@ -46,7 +57,7 @@ def main(step, setup, cfg, outdir, q, stop):
             data = pack(dict(i=i), np.asarray(V, np.float32), np.asarray(T, np.uint32), np.asarray(util, np.float32))
             tmp = out / "frames" / f"{i}.tmp"
             tmp.write_bytes(data)
-            tmp.rename(out / "frames" / f"{i}.bin")
+            tmp.replace(out / "frames" / f"{i}.bin")
             q.put(dict(type="frame", i=i))
 
         optimize.run(Part(step), setup, cfg, q.put, frame, lambda: stop.value, out)

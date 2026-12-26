@@ -1,6 +1,8 @@
 [project]
 name = "tendril"
 version = "0.1.0"
+license = "MIT"
+license-files = ["LICENSE"]
 description = "STEP in, 3D-printable topology-optimised STEP/STL out"
 requires-python = ">=3.12,<3.14"
 dependencies = [
@@ -16,8 +18,10 @@ dependencies = [
   "websockets",
   "python-multipart",
   "hidapi",
-  "warp-lang",
 ]
+
+[project.optional-dependencies]
+gpu = ["warp-lang"]   # NVIDIA only; everything works without it
 
 [tool.uv]
 package = false

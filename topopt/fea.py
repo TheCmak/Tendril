@@ -159,7 +159,7 @@ def _project(Ke, p, T, out):
 
 
 @njit(parallel=True, **FAST)
-def _galerkin0(KE, E, conn, free, child, cp, CP, M, out):
+def _galerkin0(KE, E, conn, free, child, CP, M, out):
     for c in prange(len(child)):
         out[c] = 0
         T = np.empty((24, 24), np.float32)
@@ -336,7 +336,7 @@ class Solver:
         for i, L in enumerate(self.levels[1:]):
             up = self.levels[i]
             if i == 0:
-                _galerkin0(self.KE32, self.E32, up.conn, self.free, up.child, _CP, _CP, self.M, L.K)
+                _galerkin0(self.KE32, self.E32, up.conn, self.free, up.child, _CP, self.M, L.K)
             else:
                 _galerkin1(up.K, up.child, _CP, L.K)
             d = _diag1(L.K, L.conn, L.n)

@@ -111,11 +111,11 @@ def mirrored(a, sym):
 
 
 class Grid:
-    def __init__(self, part, target, sym=None):
+    def __init__(self, part, target, sym=None, hmax=None):
         lo, hi = part.bounds
         # near the target size, pick the voxel that divides the part's dimensions most evenly
         d = hi - lo
-        c = (part.volume / target) ** (1 / 3) * np.linspace(0.93, 1.07, 141)
+        c = hmax * np.linspace(0.96, 1.0, 81) if hmax else (part.volume / target) ** (1 / 3) * np.linspace(0.93, 1.07, 141)
         miss = np.abs(np.maximum(1, np.round(d / c[:, None])) * c[:, None] - d) / d
         self.h = h = float(c[np.argmin(miss.sum(1))])
         n = np.maximum(1, np.ceil(d / h - 0.1)).astype(int)

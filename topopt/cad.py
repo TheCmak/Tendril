@@ -1,10 +1,9 @@
 """STEP in, tessellation with face ids, and B-rep out (OpenCascade)."""
-import math
 import numpy as np
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon,
                                 BRepBuilderAPI_MakeSolid, BRepBuilderAPI_MakeWire)
@@ -57,6 +56,23 @@ def read_step(path):
     if not solids(s):
         raise ValueError("The STEP file has no solid bodies, only surfaces or curves. Export it as a solid.")
     return s
+
+
+def fuse(shape):
+    """One clean volume from a multi-body file. Left alone, shared regions would count as empty."""
+    bodies = solids(shape)
+    if len(bodies) < 2:
+        return shape
+    vols = [volume(b) for b in bodies]
+    out = bodies[0]
+    for b in bodies[1:]:
+        op = BRepAlgoAPI_Fuse(out, b)
+        if not op.IsDone():
+            raise ValueError("The bodies in this file could not be merged. Merge them in CAD and export again.")
+        out = op.Shape()
+    if not solids(out) or not max(vols) * 0.999 <= volume(out) <= sum(vols) * 1.001 or not valid(out):
+        raise ValueError("The bodies in this file could not be merged cleanly. Merge them in CAD and export again.")
+    return out
 
 
 def write_step(shape, path):

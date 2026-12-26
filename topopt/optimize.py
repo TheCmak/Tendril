@@ -10,7 +10,7 @@ import math
 import time
 import numpy as np
 from numba import njit, prange
-from scipy.ndimage import distance_transform_edt, gaussian_filter, gaussian_filter1d
+from scipy.ndimage import distance_transform_edt, gaussian_filter1d
 
 from . import geometry
 from .fea import Solver, quad
@@ -238,15 +238,72 @@ def stress_term(S, rho, s2, U, A, form, unit, KE, ref, tol=5e-3):
     return agg ** (1 / PN), dS
 
 
+def gpu_fits(n):
+    """Room for n voxels: about 1.2 kB each plus working space. A game running can leave less than that."""
+    from . import fea_gpu
+    return fea_gpu.free_bytes() >= 1200 * n + 1.5e9
+
+
+def find_device(device, n):
+    """Where a run of n voxels would go: gpu, cpu, or cpu_busy when the card is short of free memory."""
+    if device != "cpu":
+        try:
+            from . import fea_gpu
+            if fea_gpu.available():
+                return "gpu" if device == "gpu" or gpu_fits(n) else "cpu_busy"
+        except ImportError:
+            pass   # the GPU solver is not installed here
+        except Exception as e:
+            print("GPU check failed, using CPU:", e, flush=True)
+    return "cpu"
+
+
+ACROSS = {"gpu": 3, "cpu": 2}   # voxels across the thinnest member
+LEAST = {"gpu": RES["standard"], "cpu": RES["draft"]}   # small or chunky parts still need enough voxels for the stresses
+BOX = 20_000_000   # bounding-box cells, leaving room for the finer checking mesh
+
+
+def mesh_plan(part, cfg):
+    """Voxel size for this run. "auto" follows the minimum thickness and the hardware; the others are fixed counts."""
+    feat, res, dev = min_feature(cfg["printer"]), cfg["resolution"], cfg.get("device", "auto")
+    box = float(np.prod(part.bounds[1] - part.bounds[0]))
+
+    def size(across, least):
+        want = min(feat / across, (part.volume / least) ** (1 / 3))
+        return max(want, (part.volume / RES["ultra"]) ** (1 / 3), (box / BOX) ** (1 / 3))
+
+    if res != "auto":
+        h = (part.volume / RES[res]) ** (1 / 3)
+        use = find_device(dev, part.volume / h ** 3)
+    else:
+        for across in (ACROSS["gpu"], ACROSS["cpu"]):   # a nearly full card may still take the coarser mesh
+            h = size(across, LEAST["gpu"] if across == ACROSS["gpu"] else LEAST["cpu"])
+            use = find_device(dev, part.volume / h ** 3)
+            if use == "gpu":
+                break
+    return dict(h=h, voxels=round(part.volume / h ** 3), feature=feat, thinnest=max(feat, 2 * h), device=use,
+                coarse=2 * h > feat * 1.02, auto=res == "auto")
+
+
+def make_grid(part, cfg, sym=None):
+    if cfg["resolution"] == "auto":
+        return Grid(part, None, sym, hmax=mesh_plan(part, cfg)["h"])
+    return Grid(part, RES[cfg["resolution"]], sym)
+
+
 def make_solver(mask, h, nu, fixed, device):
     if device != "cpu":
         try:
             from . import fea_gpu
             if fea_gpu.available():
-                # about 1.2 kB per voxel plus working room; a game running can leave less than that
-                if device == "auto" and fea_gpu.free_bytes() < 1200 * mask.sum() + 1.5e9:
+                if device == "auto" and not gpu_fits(mask.sum()):
                     return Solver(mask, h, nu, fixed), "cpu_busy"
                 return fea_gpu.GpuSolver(mask, h, nu, fixed), "gpu"
+            if device == "gpu":
+                raise ValueError("No usable NVIDIA GPU here. Set the solver to Auto or CPU.")
+        except ImportError:
+            if device == "gpu":
+                raise ValueError("The GPU solver is not installed here. Set the solver to Auto or CPU.") from None
         except Exception as e:
             if device == "gpu":
                 raise
@@ -259,13 +316,85 @@ def min_feature(pr):
     return pr.get("min_feature") or max(2 * pr["walls"] * 1.05 * pr["nozzle"], 4 * pr["nozzle"])
 
 
+def validate(part, setup, cfg, complete=True):
+    """Readable errors for bad input. complete=False allows a setup that is still being filled in."""
+    def num(v, name, lo=None, hi=1e9, strict=True):
+        v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else math.nan
+        if abs(v) > 1e9:
+            v = math.nan
+        if not math.isfinite(v) or (lo is not None and (v <= lo if strict else v < lo)) or (hi is not None and v > hi):
+            lim = "" if lo is None else f" It must be {'above' if strict else 'at least'} {lo:g}" + (f" and at most {hi:g}." if hi is not None else ".")
+            raise ValueError(f"{name} is not valid.{lim}")
+        return v
+
+    def pick(v, allowed, name):
+        if v not in allowed:
+            raise ValueError(f"{name} is not valid.")
+
+    try:
+        pr, mat = cfg["printer"], cfg["printer"]["material"]
+        pick(cfg["resolution"], ("auto", *RES), "Mesh size")
+        pick(cfg["mode"], ("free", "extrude"), "Geometry mode")
+        pick(cfg["axis"], AX, "Extrusion axis")
+        pick(cfg["goal"], ("weight", "strength", "combined"), "Goal")
+        pick(cfg.get("device", "auto"), ("auto", "gpu", "cpu"), "Solver device")
+        pick(pr["build"], [s + a for s in "+-" for a in "xyz"], "Build direction")
+        num(cfg["sf"], "Safety factor", 0)
+        num(cfg["mass_limit"], "Weight limit", 0, 1)
+        num(cfg.get("balance", 0.5), "Balance", 0, 1, False)
+        num(cfg.get("threads") or 0, "CPU workers", 0, 1024, False)
+        num(mat["E"], "Stiffness", 0)
+        num(mat["nu"], "Poisson's ratio", 0, 0.49)
+        num(mat["sxy"], "Strength in layer", 0)
+        num(mat["sz"], "Strength between layers", 0)
+        num(mat["rho"], "Density", 0)
+        num(pr["nozzle"], "Nozzle size", 0, 2)
+        bool(pr["supports"])
+        num(pr["walls"], "Wall loops", 1, 100, False)
+        num(pr["infill"], "Infill", 0, 100)
+        if pr.get("min_feature") is not None:
+            num(pr["min_feature"], "Minimum thickness", 0, 1000)
+        for ax, pos in (setup.get("symmetry") or {}).items():
+            pick(ax, AX, "Symmetry axis")
+            if pos is not None:
+                num(pos, "Symmetry plane position", part.bounds[0][AX[ax]] - 1e-6, part.bounds[1][AX[ax]] + 1e-6)
+        for kind in ("fixtures", "loads", "keeps"):
+            if not isinstance(setup.get(kind, []), list):
+                raise ValueError(f"The list of {kind} is not valid.")
+            for it in setup.get(kind, []):
+                if any(not isinstance(f, int) or not 0 <= f < len(part.faces) for f in it["faces"]):
+                    raise ValueError(f"'{it['name']}' uses a face that is not in this part.")
+                if complete and not it["faces"]:
+                    raise ValueError(f"'{it['name']}' has no faces.")
+                num(it.get("keep", 2), f"Keep solid depth of '{it['name']}'", 0, 1e4, False)
+        for it in setup["fixtures"]:
+            if len(it["lock"]) != 3:
+                raise ValueError(f"Fixture '{it['name']}' is not valid.")
+        for it in setup["loads"]:
+            pick(it["type"], ("force", "pressure", "torque"), f"Type of load '{it['name']}'")
+            if num(it["value"], f"Load '{it['name']}'") == 0:
+                raise ValueError(f"Load '{it['name']}' is zero. Give it a value or delete it.")
+            int(it.get("case", 1))
+            if it.get("origin") is not None:
+                if len(it["origin"]) != 3:
+                    raise ValueError(f"Centre of load '{it['name']}' is not valid.")
+                for v in it["origin"]:
+                    num(v, f"Centre of load '{it['name']}'")
+            if it["type"] != "pressure":
+                d = [num(v, f"Direction of load '{it['name']}'") for v in it["direction"]]
+                if len(d) != 3 or math.hypot(*d) < 1e-9:
+                    raise ValueError(f"Load '{it['name']}' has no direction.")
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"The request is incomplete or malformed ({type(e).__name__}: {e}).") from e
+
+
 def prepare(part, setup, cfg):
     """Shared by the pre-mesh preview and the optimiser."""
     if not setup["fixtures"]:
         raise ValueError("Add at least one fixture on the Setup page.")
     if not setup["loads"]:
         raise ValueError("Add at least one load on the Setup page.")
-    grid = Grid(part, RES[cfg["resolution"]], planes(setup))
+    grid = make_grid(part, cfg, planes(setup))
     bc = BC(grid, grid.mask, part, setup["fixtures"], setup["loads"])
     bc.check()
     passive = np.zeros(grid.shape, bool)
@@ -313,6 +442,7 @@ def infill_rel(grid, mask, pr):
 def run(part, setup, cfg, emit, frame, stopped, outdir):
     """emit(dict) sends progress; frame(i, V, T, util) stores one step's geometry; stopped() -> 0/1(finish now)/2(cancel)."""
     t0 = time.time()
+    validate(part, setup, cfg)
     pr, mat = cfg["printer"], cfg["printer"]["material"]
     build = (AX[pr["build"][1]], pr["build"][0] == "+")
     emit(dict(type="stage", text="Building voxel mesh"))
@@ -333,6 +463,9 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
                          "Reduce the keep depth" + (" or pick another extrude axis." if cfg["mode"] == "extrude" else "."))
     ex = AX[cfg["axis"]] if cfg["mode"] == "extrude" else None
     feat = max(min_feature(pr), 2 * h)
+    if feat > 1.02 * min_feature(pr):
+        emit(dict(type="warn", text=f"The mesh is too coarse for your {min_feature(pr):.2f} mm minimum thickness, so members will be about {feat:.1f} mm or thicker. "
+                  + ("The part is too large for a finer Auto mesh." if cfg["resolution"] == "auto" else "Set the mesh to Auto to match it.")))
     overhang = ex is None and not pr["supports"]
     if overhang and build[0] in grid.sym:
         overhang = False
@@ -342,6 +475,9 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
     S, dev = make_solver(mask, h, mat["nu"], bc.fixed, cfg.get("device", "auto"))
     emit(dict(type="info", voxels=n, h=h, device=dev, feature=feat, dofs=3 * S.n, passive=float(pf)))
     cases = {c: bc.force(c, S.nodes) for c in bc.cases}
+    for c, f in cases.items():
+        if np.abs(f * S.free).max() < 1e-9:
+            raise ValueError(f"The loads in case {c} act only on points that are held by a fixture, so they do nothing.")
     B0 = S.Bc
     form = B0.T @ stress_form(S.D, mat, build[0]) @ B0
     unit = mat["E"] / h / mat["sxy"]
@@ -353,7 +489,7 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
     floor = min(0.98, pf + 0.04)
     top = 1.0 if goal == "weight" else max(cap, floor)
     if goal != "weight" and cap < floor:
-        emit(dict(type="warn", text=f"Kept faces alone need {pf:.0%} of the material, so the {cap:.0%} limit cannot be met."))
+        emit(dict(type="warn", text=f"Kept faces and the least material around them need about {floor:.0%} of the weight, so the {cap:.0%} limit cannot be met."))
     vol = top if goal == "strength" else min(top, max(floor, 0.6))
     gamma = cfg.get("stress_weight", 0.8 if goal == "strength" else 0.6)   # weight of stress vs stiffness
     x = np.full(n, min(vol, 0.95))
@@ -361,8 +497,8 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
     U, A = {}, {}
     C0 = None
     calib = 1.0
-    N = ITERS[cfg["resolution"]]
-    hist, it, best, rounds = [], 0, None, 0
+    N = ITERS[cfg["resolution"] if cfg["resolution"] in RES else min(RES, key=lambda r: abs(math.log(n / RES[r])))]
+    hist, it, best, rounds, vmin = [], 0, None, 0, 0.0
     phase_end, beta_max = N, 16.0
 
     def ensure():
@@ -402,7 +538,7 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
         want = peak * calib * sf * 1.04  # small margin so the final check lands above the target
         need_v = v * min(1.25, max(0.2, want)) ** 0.8
         tgt = need_v if goal == "weight" else top if goal == "strength" else need_v + bal * (top - need_v)
-        tgt = min(top, max(floor, tgt))
+        tgt = min(top, max(floor, tgt, vmin))
         rate = 0.05 if k < 0.8 else 0.025
         vol = min(max(tgt, v * (1 - rate)), v * (1 + rate), top)
         dj = F.backward(dJ)
@@ -446,25 +582,46 @@ def run(part, setup, cfg, emit, frame, stopped, outdir):
             if better:
                 best = res
             off = res["sf"] / sf
+            # a missed check must be answered with more material, or the next round can drift back to the same shape
+            vmin = 0.0 if ok else v * min(1.2, max(1.05, 1.03 / off))
             calib *= real / max(peak * calib, 1e-9)
-        done = goal == "strength" or (res and 1.0 <= off <= 1.1) or (goal == "combined" and res and ok)
-        if finish or done or rounds >= 5 or (rounds >= 3 and best):
+        done = res and (goal == "strength" or 1.0 <= off <= 1.1 or (goal == "combined" and ok))
+        # keep correcting while the target is missed and each round still helps
+        if finish or done or (best and rounds >= (3 if best["ok"] else 10)) or (best and not best["ok"] and v >= top - 0.005 and rounds):
             break
         rounds += 1
         phase_end = it + max(10, N // 5)
         emit(dict(type="stage", text=f"Adjusting material to hit safety factor {sf:g} (round {rounds})"))
 
+    if best.get("trimmed") is False:
+        emit(dict(type="warn", text="The CAD surface is not cleanly closed, so the result follows the voxel mesh instead of your exact faces. Use a finer mesh, or repair the part in CAD."))
+    if best["check"].get("note"):
+        emit(dict(type="warn", text=best["check"]["note"]))
     emit(dict(type="stage", text="Writing files"))
     geometry.export(part, best, cfg, outdir, emit)
     V, T = best["mesh"]
     dV, dT = geometry.refine(V, T, 2.5 * h)
     frame(it + 1, dV, dT, geometry.sample(best["check"]["field"], best["mask"], grid, dV))
     full_mass = part.volume * mat["rho"] / 1000
-    emit(dict(type="done", frame=it + 1, picked=best["it"], sf=best["sf"], ok=bool(best["ok"]), target_sf=sf, goal=goal,
+    emit(dict(type="done", frame=it + 1, picked=best["it"], sf=best["sf"], sf_range=best["sf_range"], ok=bool(best["ok"]), target_sf=sf, goal=goal,
               mass=best["mass"], mass0=full_mass, volume_frac=best["volume_frac"], disp=best["check"]["disp"],
               peak_mpa=best["check"]["peak"] * mat["sxy"], max_mpa=best["check"]["max"] * mat["sxy"],
               dims=np.ptp(V, axis=0).tolist(), triangles=len(T), step_kind=best.get("step_kind"),
               overhang=geometry.overhang_area(V, T, build), elapsed=time.time() - t0))
+
+
+class TooBig(Exception):
+    pass
+
+
+def finer(part, grid, cfg):
+    """Second mesh for the stress check, about 1.4 times finer. Built once per run."""
+    if not hasattr(grid, "fine"):
+        try:
+            grid.fine = Grid(part, part.volume / grid.h ** 3 * 2.8)
+        except ValueError as e:
+            raise TooBig("the part is too large in its bounding box") from e
+    return grid.fine
 
 
 def finalise(part, setup, cfg, grid, passive, rho, seeds, build, ex):
@@ -487,7 +644,30 @@ def _finalise(part, setup, cfg, grid, rho, seeds, build, ex, thicken):
     if not m.any():
         raise RuntimeError("no material reaches the fixtures yet")
     rel, fill = infill_rel(grid, m, pr)
-    res["check"] = analyse(grid, m, part, setup, mat, build[0], cfg.get("device", "auto"), rel)
+    res["check"] = chk = analyse(grid, m, part, setup, mat, build[0], cfg.get("device", "auto"), rel)
+    # the answer moves with voxel size, so check the same shape on a finer mesh and trust the worse one
+    sfs = [1 / chk["peak"]]
+    try:
+        g2 = finer(part, grid, cfg)
+        m2 = voxelize(V, T, g2.origin, g2.h, g2.shape) & g2.mask
+        s2 = np.zeros(g2.shape, bool)
+        for it in setup["fixtures"]:
+            s2 |= skin(g2, part, it["faces"], g2.h)
+        m2 = connected(m2, s2 & m2)
+        if not m2.any():
+            raise RuntimeError("no material reaches the fixtures on the finer mesh")
+        try:
+            c2 = analyse(g2, m2, part, setup, mat, build[0], cfg.get("device", "auto"), infill_rel(g2, m2, pr)[0])
+        except MemoryError:
+            raise
+        except Exception as e:   # the shape already passed on the working mesh; do not lose it to the second opinion
+            raise TooBig(str(e)[:120] or type(e).__name__) from e
+        sfs.append(1 / c2["peak"])
+        for k in ("peak", "max", "disp"):
+            chk[k] = max(chk[k], c2[k])
+    except (MemoryError, TooBig) as e:
+        chk["note"] = f"The finer-mesh stress check was skipped ({str(e) or 'out of memory'}). The safety factor comes from one mesh only."
+    res["sf_range"] = [min(sfs), max(sfs)]
     res["mask"] = m
     res["volume_frac"] = res["volume"] / part.volume
     res["mass"] = res["volume"] * mat["rho"] / 1000 * float(fill.mean())

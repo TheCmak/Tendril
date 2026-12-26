@@ -12,7 +12,7 @@ const MATERIALS = {
   petg: { name: 'PETG (generic)', E: 2000, nu: .38, sxy: 42, sz: 29, rho: 1.27, src: 'Typical values, not from a specific data sheet.' },
 };
 const DEFAULT_CFG = {
-  goal: 'weight', mass_limit: .4, sf: 2, balance: .5, mode: 'free', axis: 'z', resolution: 'standard', device: 'auto', threads: 0,
+  goal: 'weight', mass_limit: .4, sf: 2, balance: .5, mode: 'free', axis: 'z', resolution: 'auto', device: 'auto', threads: 0,
   printer: { material_id: 'asa', material: { ...MATERIALS.asa }, nozzle: .4, layer: .2, walls: 3, infill: 100, build: '+z', supports: true, auto_feature: true, min_feature: 2.5 },
 };
 const KINDS = { fixtures: ['Fixture', 'Fixtures'], loads: ['Load', 'Loads'], keeps: ['Keep face', 'Keep'] };
@@ -26,6 +26,7 @@ const S = {
   page: 'viewer', part: null, setup: blank(), cfg: merge(structuredClone(DEFAULT_CFG), JSON.parse(localStorage.cfg || '{}')),
   tool: 'fixtures', active: null, view: 'model', pre: null, sys: {}, job: null, cur: null, follow: true, stress: true, ghost: true, mouse: {}, busy: '', symAxis: 'x', match: {},
 };
+if (!localStorage.autoMesh) { S.cfg.resolution = 'auto'; localStorage.autoMesh = 1; if (localStorage.cfg) localStorage.cfg = JSON.stringify(S.cfg); } // settings saved before Auto existed
 const V = new Viewer($('#view'));
 V.smOpt = { ...V.smOpt, ...JSON.parse(localStorage.sm || '{}') };
 window.__app = { S, V };
@@ -53,8 +54,9 @@ async function openPart(get, name) {
     if (p.solids > 1) toast(`This file has ${p.solids} bodies. They will be treated as one part.`);
   } catch (e) { toast(e.message, 8000); }
   S.busy = ''; render();
+  if (S.page === 'run' && S.job?.frames.length) showFrame(S.job.frames.at(-1)); // reopening the part must not blank a result that is on screen
 }
-const upload = f => { if (!f) return; if (!/\.(step|stp)$/i.test(f.name)) return toast('Choose a .step or .stp file.'); const d = new FormData(); d.append('file', f); openPart(() => api('/api/upload', d), f.name); };
+const upload = f => { if (!f) return; if (!/\.(step|stp)$/i.test(f.name)) return toast('Choose a .step or .stp file.'); if (f.size > 1e8) return toast('That file is over 100 MB. Simplify it and export again.'); const d = new FormData(); d.append('file', f); openPart(() => api('/api/upload', d), f.name); };
 
 const face = id => S.part.faces[id];
 const faceName = f => `${f.type} ${f.id + 1}`;
@@ -142,8 +144,23 @@ const num = (label, path, unit = '', o = {}) => `<div class="row"><label for="${
 const sel = (label, path, opts) => `<div class="row"><label for="${path}">${label}</label><select id="${path}" data-s="${path}">${opts.map(([v, t]) => `<option value="${v}" ${String(get(path)) === String(v) ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
 const seg = (path, opts) => `<div class="seg">${opts.map(([v, t]) => `<button data-set="${path}" data-v="${v}" aria-pressed="${String(get(path)) === String(v)}">${t}</button>`).join('')}</div>`;
 const chk = (label, path) => `<label class="check"><input type="checkbox" data-c="${path}" ${get(path) ? 'checked' : ''}>${label}</label>`;
-const RESO = [['draft', 'Draft, 40k'], ['standard', 'Standard, 150k'], ['fine', 'Fine, 500k'], ['ultra', 'Ultra, 1.2M']];
+const RESO = [['auto', 'Auto'], ['draft', 'Draft, 40k'], ['standard', 'Standard, 150k'], ['fine', 'Fine, 500k'], ['ultra', 'Ultra, 1.2M']];
 const AXES = [['x', 'X'], ['y', 'Y'], ['z', 'Z']];
+
+let planKey = '';
+const planText = () => {
+  const p = S.plan; if (!p) return ''; if (p.error) return `<p class="bad small">${esc(p.error)}</p>`;
+  const slow = p.device !== 'gpu' && p.voxels > 250e3;
+  return `<p class="muted small">About ${n(Math.round(p.voxels / 1000), 0)}k voxels of ${n(p.h, 2)} mm, ${n(p.feature / p.h, 1)} across your ${n(p.feature, 2)} mm minimum thickness.</p>
+    ${p.coarse ? `<p class="bad small">Too coarse for that thickness: members will be about ${n(p.thinnest, 1)} mm or thicker. ${p.auto ? 'This part is too large for a finer Auto mesh.' : 'Auto picks a mesh that matches it.'}</p>` : ''}
+    ${slow ? '<p class="bad small">This is a large mesh for a CPU, so expect a long run. Draft is quicker for a first look.</p>' : ''}`;
+};
+async function plan() { // voxel size the server would use for these settings
+  if (!S.part || S.page !== 'optimize') return;
+  const c = wireCfg(), body = { part: S.part.id, cfg: c }, key = JSON.stringify([S.part.id, c.resolution, c.device, c.printer]); if (key === planKey) return; planKey = key;
+  let r; try { r = await api('/api/meshplan', body); } catch (e) { r = { error: e.message }; }
+  if (key === planKey) { S.plan = r; if ($('#plan')) $('#plan').innerHTML = planText(); }
+}
 
 // ------------------------------------------------------------------ sidebars
 const side = {
@@ -182,21 +199,22 @@ const side = {
       ${sel('Material', 'cfg.printer.material_id', [...Object.entries(MATERIALS).map(([k, v]) => [k, v.name]), ['custom', 'Custom']])}
       ${num('Stiffness', 'cfg.printer.material.E', 'MPa')}${num('Strength in layer', 'cfg.printer.material.sxy', 'MPa')}${num('Strength between layers', 'cfg.printer.material.sz', 'MPa')}${num('Density', 'cfg.printer.material.rho', 'g/cm³')}
       <p class="muted small">${MATERIALS[p.material_id]?.src || 'Your own values.'}</p>
-      ${sel('Nozzle', 'cfg.printer.nozzle', [[.2, '0.2 mm'], [.4, '0.4 mm'], [.6, '0.6 mm'], [.8, '0.8 mm']])}${num('Layer height', 'cfg.printer.layer', 'mm', { step: .04, min: .04 })}${num('Wall loops', 'cfg.printer.walls', '', { step: 1, min: 1 })}${num('Infill', 'cfg.printer.infill', '%', { min: 5, max: 100, step: 5 })}
+      ${sel('Nozzle', 'cfg.printer.nozzle', [[.2, '0.2 mm'], [.4, '0.4 mm'], [.6, '0.6 mm'], [.8, '0.8 mm']])}${num('Layer height', 'cfg.printer.layer', 'mm', { step: .04, min: .04 })}<p class="muted small">Layer height is only checked against the nozzle. It does not change the result.</p>${num('Wall loops', 'cfg.printer.walls', '', { step: 1, min: 1 })}${num('Infill', 'cfg.printer.infill', '%', { min: 5, max: 100, step: 5 })}
       ${sel('Up on the build plate', 'cfg.printer.build', Object.keys(DIRS).map(k => [k, k[0].replace('-', '−') + k[1].toUpperCase()]))}
       ${chk('Minimum thickness from nozzle and walls', 'cfg.printer.auto_feature')}
       ${p.auto_feature ? `<div class="row"><span>Minimum thickness</span><span style="text-align:right">${n(autoFeature(), 2)} mm</span></div>` : num('Minimum thickness', 'cfg.printer.min_feature', 'mm', { min: .4, step: .1 })}
       ${p.layer > p.nozzle * .75 ? `<p class="bad small">Layer height is over 75% of the nozzle size. Layers will bond poorly.</p>` : ''}
-      ${ex ? `<p class="muted small">${p.build[1] === c.axis ? 'Printing along the extrusion axis, so the new cut-outs need no supports.' : `Set “up” to ${c.axis.toUpperCase()} to print the new cut-outs without supports.`}</p>` : chk('Allow supports', 'cfg.printer.supports') + (p.supports ? '' : `<p class="muted small">New overhangs are held to 45°. Expect a somewhat heavier part. Overhangs already in your model stay.</p>` + (S.setup.symmetry[p.build[1]] !== null ? `<p class="bad small">You are mirroring across ${p.build[1].toUpperCase()}, which is also the print direction. Both cannot hold, so the 45° limit will be ignored. Choose another “up” direction to keep it.</p>` : ''))}
+      ${ex ? `<p class="muted small">${p.build[1] === c.axis ? 'Printing along the extrusion axis, so the new cut-outs need no supports.' : `Set “up” to ${c.axis.toUpperCase()} to print the new cut-outs without supports.`}</p>` : chk('Allow supports', 'cfg.printer.supports') + (p.supports ? '' : `<p class="muted small">Steers new material away from overhangs past 45°, for a somewhat heavier part. A few can remain, mostly around kept faces, so check the slicer preview. Overhangs already in your model stay.</p>` + (S.setup.symmetry[p.build[1]] !== null ? `<p class="bad small">You are mirroring across ${p.build[1].toUpperCase()}, which is also the print direction. Both cannot hold, so the 45° limit will be ignored. Choose another “up” direction to keep it.</p>` : ''))}
       <p class="${fits ? 'muted' : 'bad'} small">${fits ? 'Fits' : 'Does not fit'} the 256 mm build volume (${foot.map(v => n(v)).join(' × ')}, ${n(d[ax])} mm tall).</p>
-      <h2>Solver</h2>${sel('Mesh', 'cfg.resolution', RESO)}
+      <h2>Solver</h2>${sel('Mesh', 'cfg.resolution', RESO)}<div id="plan">${planText()}</div>
       ${sel('Run on', 'cfg.device', [['auto', S.sys.gpu ? 'Auto (GPU)' : 'Auto (CPU)'], ...(S.sys.gpu ? [['gpu', 'GPU']] : []), ['cpu', 'CPU']])}
+      ${S.sys.threads ? `<p class="muted small">${S.sys.gpu ? `Found ${esc(S.sys.gpu)}. Auto uses it, or the CPU if its memory is full.` : 'No NVIDIA GPU here, so this runs on the CPU.'}</p>` : ''}
       ${sel('CPU workers', 'cfg.threads', [[0, `All (${S.sys.threads || '?'})`], ...[2, 4, 6, 8, 12, 16, 24].filter(t => t < (S.sys.threads || 99)).map(t => [t, t])])}
       <div class="stack">${runBtn()}</div>`;
   },
   run() {
     const j = S.job; if (!S.part && !j) return needPart();
-    if (!j) return `<h2>Ready to run</h2><dl><dt>Goal</dt><dd>${goalText(S.cfg)}</dd><dt>Geometry</dt><dd>${S.cfg.mode === 'free' ? 'Free form' : `Extruded along ${S.cfg.axis.toUpperCase()}`}</dd>${symOn().length ? `<dt>Symmetry</dt><dd>${symText()}</dd>` : ''}<dt>Material</dt><dd>${esc(S.cfg.printer.material.name)}</dd><dt>Mesh</dt><dd>${RESO.find(r => r[0] === S.cfg.resolution)[1]} voxels</dd></dl><div class="stack">${runBtn()}</div>`;
+    if (!j) return `<h2>Ready to run</h2><dl><dt>Goal</dt><dd>${goalText(S.cfg)}</dd><dt>Geometry</dt><dd>${S.cfg.mode === 'free' ? 'Free form' : `Extruded along ${S.cfg.axis.toUpperCase()}`}</dd>${symOn().length ? `<dt>Symmetry</dt><dd>${symText()}</dd>` : ''}<dt>Material</dt><dd>${esc(S.cfg.printer.material.name)}</dd><dt>Mesh</dt><dd>${RESO.find(r => r[0] === S.cfg.resolution)[1]}${S.cfg.resolution === 'auto' ? '' : ' voxels'}</dd></dl><div class="stack">${runBtn()}</div>`;
     const E = t => j.events.filter(e => e.type === t), it = E('iter').at(-1), info = E('info')[0], done = E('done')[0], err = E('error')[0], stage = E('stage').at(-1), live = j.state === 'running';
     let h = '';
     if (live) h += `<h2>Optimizing ${esc(j.name)}</h2><p>${esc(it && !/final|files/i.test(stage?.text) ? `Step ${it.it} of about ${it.of}` : stage?.text || 'Starting')}</p><progress max="1" ${it ? `value="${Math.min(.98, it.it / it.of)}"` : ''}></progress>
@@ -207,6 +225,7 @@ const side = {
       const cut = 1 - done.mass / done.mass0;
       h += `<p class="result">${n(done.mass)} g</p><p>${n(cut * 100, 0)}% lighter than the solid part (${n(done.mass0)} g)</p>
         <p class="${done.ok ? 'good' : 'bad'}">Safety factor ${n(done.sf, 2)}${done.goal === 'strength' ? '' : done.ok ? `, target ${n(done.target_sf, 2)} met` : `. Target ${n(done.target_sf, 2)} was not reached: use a stronger material, a higher weight limit or a larger starting part.`}</p>
+        ${done.sf_range && done.sf_range[1] - done.sf_range[0] > .005 ? `<p class="muted small">Two meshes gave ${n(done.sf_range[0], 2)} and ${n(done.sf_range[1], 2)}. The lower one is used.</p>` : ''}
         <div class="stack"><button class="primary" data-exp="step" ${done.step_kind ? '' : 'disabled'}>Export STEP</button><button data-exp="stl">Export STL, original position</button><button data-exp="stl_bed">Export STL, turned for the build plate</button></div>
         <p class="muted small">${done.step_kind === 'exact' ? 'The STEP keeps your original CAD faces and holes.' : done.step_kind ? 'Free-form shapes export as a faceted STEP solid. Flat faces stay flat; curved ones are small facets.' : 'STEP export failed for this shape.'}</p>
         <dl><dt>Peak stress</dt><dd>${n(done.peak_mpa)} MPa</dd><dt>Highest single point</dt><dd>${n(done.max_mpa)} MPa</dd><dt>Deflection</dt><dd>${n(done.disp, 2)} mm</dd><dt>Size</dt><dd>${done.dims.map(v => n(v)).join(' × ')} mm</dd><dt>Overhang past 45°</dt><dd>${n(done.overhang / 100)} cm²</dd><dt>Time</dt><dd>${time(done.elapsed)}</dd></dl>
@@ -253,7 +272,7 @@ function meshSide() {
   const vox = m.feature / m.h;
   h += `<dl><dt>Voxels</dt><dd>${n(m.voxels, 0)}</dd><dt>Voxel size</dt><dd>${n(m.h, 2)} mm</dd><dt>Volume vs CAD</dt><dd>${m.volume_error >= 0 ? '+' : '−'}${n(Math.abs(m.volume_error) * 100)}%</dd><dt>Locked as solid</dt><dd>${n(m.locked * 100)}%</dd><dt>Minimum thickness</dt><dd>${n(m.feature, 2)} mm (${n(vox)} voxels)</dd></dl>`;
   if (m.note) h += `<p class="bad" style="margin-top:12px">${esc(m.note)}</p>`;
-  if (vox < 2) h += `<p class="small muted" style="margin-top:12px">Your minimum thickness is under 2 voxels, so members will come out at least ${n(2 * m.h, 1)} mm thick. A finer mesh allows thinner ones.</p>`;
+  if (vox < 1.96) h += `<p class="small muted" style="margin-top:12px">This mesh is too coarse for your minimum thickness, so members will be about ${n(2 * m.h, 1)} mm or thicker. ${S.cfg.resolution === 'auto' ? 'The part is too large for a finer Auto mesh.' : 'Auto picks a mesh that matches it.'}</p>`;
   if (Math.abs(m.volume_error) > .05) h += `<p class="small muted" style="margin-top:12px">The mesh misses some detail in this part. Try a finer one.</p>`;
   if (m.totals.length) h += `<h2>Applied loads</h2><dl>${m.totals.map(t => `<dt>${esc(t.name)}</dt><dd>${Math.hypot(...t.force) > 1e-3 * Math.hypot(...t.moment) ? `${n(Math.hypot(...t.force))} N` : `${n(Math.hypot(...t.moment) / 1000, 2)} N·m`}</dd>`).join('')}</dl>`;
   return h + `<div class="stack"><button class="primary wide" data-go="optimize" ${missing().length ? 'disabled' : ''}>Continue to Optimize</button></div>`;
@@ -268,7 +287,7 @@ function render() {
   const a = $('#side'), y = a.scrollTop, f = document.activeElement?.id; a.innerHTML = side[S.page](); a.scrollTop = y; if (f && a.contains(document.getElementById(f))) document.getElementById(f).focus();
   const d = $('#drop'); d.hidden = !!(S.part && !S.busy) || (S.page === 'run' && !!S.job && !S.busy); d.classList.toggle('veil', !!S.part);
   d.innerHTML = S.busy ? `<h1>${S.busy}…</h1>` : `<h1>Drop a STEP file here</h1><button class="primary" data-act="open">Choose file</button><button class="quiet" data-act="sample">or try the sample bracket</button>`;
-  $('#cam').hidden = !d.hidden; tools(); scene(); timeline(); premesh(); matchCheck();
+  $('#cam').hidden = !d.hidden; tools(); scene(); timeline(); premesh(); matchCheck(); plan();
 }
 function tools() {
   $('#tools').innerHTML = S.page !== 'setup' || !S.part ? '' : `<div class="seg" role="toolbar" aria-label="What to place">${Object.keys(KINDS).map(k => `<button data-tool="${k}" aria-pressed="${S.tool === k && S.view === 'model'}" style="--k:var(${KIND[k]})"><span class="sw"></span>${KINDS[k][1]}</button>`).join('')}<button data-tool="symmetry" aria-pressed="${S.tool === 'symmetry' && S.view === 'model'}" style="--k:var(--sym)"><span class="sw"></span>Symmetry</button></div>${seg('view', [['model', 'Model'], ['mesh', 'Mesh preview']])}`;
@@ -395,7 +414,7 @@ const route = () => { S.page = PAGES.some(p => p[0] === location.hash.slice(1)) 
 addEventListener('hashchange', route);
 
 function connect() {
-  const w = new WebSocket(`ws://${location.host}/ws`); w.onmessage = m => onEvent(JSON.parse(m.data)); w.onopen = () => resync().catch(() => { });
+  const w = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`); w.onmessage = m => onEvent(JSON.parse(m.data)); w.onopen = () => resync().catch(() => { });
   w.onclose = () => { V.space({ t: [0, 0, 0], r: [0, 0, 0] }); setTimeout(connect, 1500); };
 }
 route(); connect(); api('/api/system').then(s => { S.sys = s; render(); }).catch(() => { });

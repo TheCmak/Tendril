@@ -30,5 +30,8 @@ if ! command -v uv >/dev/null; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
   fi
 fi
-uv sync --frozen --quiet
+# the GPU solver is only installed where there is an NVIDIA card
+EXTRA=()
+if command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1; then EXTRA=(--extra gpu); fi
+uv sync --frozen --quiet "${EXTRA[@]}"
 exec uv run --frozen --no-sync python -m topopt.server "$@"
